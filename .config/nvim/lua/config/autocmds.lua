@@ -13,7 +13,8 @@ vim.api.nvim_create_autocmd({ "FileType" }, {
 vim.api.nvim_create_autocmd("FileType", {
   pattern = { "markdown", "markdown.mdx" },
   callback = function()
-    if vim.fn.search("[一-鿿]", "nw") > 0 then
+    -- Ignorecase makes this large Unicode range expensive to scan.
+    if vim.fn.search("\\C[一-鿿]", "nw") > 0 then
       vim.opt_local.spell = false
     end
   end,
