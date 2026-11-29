@@ -26,3 +26,6 @@ When sub-agents are running, continue independent necessary; otherwise use `wait
 
 ## Linux (external sandbox)
 `leash` may hide/deny file access by process+path; notably `.git` is only fully visible/writable by the `git` process.
+
+## macOS
+Chrome (headless) will crash if run under sandbox. Ask for permission to run Chrome outside the codex sandbox.
