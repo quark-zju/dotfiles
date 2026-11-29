@@ -1260,6 +1260,179 @@ def run_self_tests():
                 os.environ.clear()
                 os.environ.update(old_env)
 
+        def write_antigravity_transcript(
+            self,
+            app_data_dir,
+            conversation_id,
+            records,
+            filename="transcript_full.jsonl",
+        ):
+            logs_dir = (
+                pathlib.Path(app_data_dir)
+                / "brain"
+                / conversation_id
+                / ".system_generated"
+                / "logs"
+            )
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            transcript = logs_dir / filename
+            transcript.write_text(
+                "\n".join(json.dumps(record) for record in records) + "\n"
+            )
+            return transcript
+
+        def antigravity_user_input(
+            self,
+            prompt,
+            source="USER_EXPLICIT",
+            model_change=None,
+            wrapped=True,
+        ):
+            content = (
+                f"<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n"
+                "<ADDITIONAL_METADATA>\n"
+                "The current local time is: 2026-11-28T22:00:00-08:00.\n"
+                "</ADDITIONAL_METADATA>"
+                if wrapped
+                else prompt
+            )
+            if model_change is not None:
+                old_model, new_model = model_change
+                content += (
+                    "\n<USER_SETTINGS_CHANGE>\n"
+                    f"The user changed setting `Model Selection` from {old_model} "
+                    f"to {new_model}. No need to comment on this change.\n"
+                    "</USER_SETTINGS_CHANGE>"
+                )
+            return {
+                "step_index": 0,
+                "source": source,
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": content,
+            }
+
+        def antigravity_planner_command(self, command):
+            return {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "tool_calls": [
+                    {
+                        "name": "run_command",
+                        "args": {"CommandLine": command},
+                    }
+                ],
+            }
+
+        def test_antigravity_env_reads_prompts_and_model_until_git_commit(self):
+            conversation_id = "conv-123"
+            records = [
+                self.antigravity_user_input(
+                    "old prompt",
+                    model_change=("None", "Gemini 3.5 Pro (Low)"),
+                ),
+                self.antigravity_planner_command("git commit -m old"),
+                self.antigravity_user_input("first prompt"),
+                self.antigravity_user_input(
+                    "system note",
+                    source="SYSTEM",
+                    model_change=("Gemini 3.5 Pro (Low)", "Gemini 4 Hydrogen (High)"),
+                ),
+                self.antigravity_planner_command("rg -n 'git commit' file"),
+                self.antigravity_user_input("second prompt"),
+                self.antigravity_planner_command("git add . && git commit -m current"),
+            ]
+            old_env = os.environ.copy()
+            try:
+                with tempfile.TemporaryDirectory() as app_data_dir:
+                    self.write_antigravity_transcript(
+                        app_data_dir, conversation_id, records
+                    )
+                    os.environ.clear()
+                    os.environ["ANTIGRAVITY_APP_DATA_DIR"] = app_data_dir
+                    os.environ["ANTIGRAVITY_CONVERSATION_ID"] = conversation_id
+
+                    self.assertEqual(
+                        agent_utils.get_antigravity_env(),
+                        {
+                            "Agent-Prompt": "first prompt\n----\nsecond prompt",
+                            "Agent-Model": "Gemini 4 Hydrogen (High)",
+                            "Agent-Harness": "antigravity",
+                        },
+                    )
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+
+        def test_antigravity_env_omits_unset_or_auto_model(self):
+            conversation_id = "conv-no-model"
+            records = [
+                self.antigravity_user_input(
+                    "first prompt", model_change=("None", "Auto")
+                ),
+                self.antigravity_user_input("second prompt", wrapped=False),
+            ]
+            old_env = os.environ.copy()
+            try:
+                with tempfile.TemporaryDirectory() as app_data_dir:
+                    self.write_antigravity_transcript(
+                        app_data_dir,
+                        conversation_id,
+                        records,
+                        filename="transcript.jsonl",
+                    )
+                    os.environ.clear()
+                    os.environ["ANTIGRAVITY_APP_DATA_DIR"] = app_data_dir
+                    os.environ["ANTIGRAVITY_CONVERSATION_ID"] = conversation_id
+
+                    self.assertEqual(
+                        agent_utils.get_antigravity_env(),
+                        {
+                            "Agent-Prompt": "first prompt\n----\nsecond prompt",
+                            "Agent-Harness": "antigravity",
+                        },
+                    )
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+
+        def test_antigravity_env_falls_back_to_compact_transcript_and_ignores_missing(
+            self,
+        ):
+            conversation_id = "conv-compact"
+            records = [
+                self.antigravity_user_input("old prompt"),
+                self.antigravity_planner_command(json.dumps("git commit -m old")),
+                self.antigravity_user_input("current prompt"),
+            ]
+            old_env = os.environ.copy()
+            try:
+                with tempfile.TemporaryDirectory() as app_data_dir:
+                    self.write_antigravity_transcript(
+                        app_data_dir,
+                        conversation_id,
+                        records,
+                        filename="transcript.jsonl",
+                    )
+                    os.environ.clear()
+                    os.environ["ANTIGRAVITY_APP_DATA_DIR"] = app_data_dir
+                    os.environ["ANTIGRAVITY_CONVERSATION_ID"] = conversation_id
+                    self.assertEqual(
+                        agent_utils.get_antigravity_env(),
+                        {
+                            "Agent-Prompt": "current prompt",
+                            "Agent-Harness": "antigravity",
+                        },
+                    )
+
+                    os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "missing"
+                    self.assertEqual(agent_utils.get_antigravity_env(), {})
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+
         def test_get_agent_env_strips_internal_model_suffix(self):
             session_id = "test-session-id"
             records = [

@@ -44,6 +44,21 @@ IMAGE_NAME_RE = re.compile(
     r"(?P<bracket>\[[^\]]+\])|(?P<bare>[^\s>]+))",
     re.IGNORECASE,
 )
+ANTIGRAVITY_USER_REQUEST_RE = re.compile(
+    r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>",
+    re.DOTALL,
+)
+ANTIGRAVITY_METADATA_BLOCK_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
+    re.DOTALL,
+)
+ANTIGRAVITY_SETTINGS_CHANGE_RE = re.compile(
+    r"<USER_SETTINGS_CHANGE>(.*?)</USER_SETTINGS_CHANGE>",
+    re.DOTALL,
+)
+ANTIGRAVITY_MODEL_SETTING_RE = re.compile(
+    r"The user changed setting `Model Selection` from .*? to (.+?)\.(?:\s|$)"
+)
 
 # Derived from https://github.com/casonadams/opencode-secret-redactor/blob/main/src/patterns.ts
 #
@@ -246,6 +261,7 @@ def get_agent_env() -> Dict[str, str]:
         or get_claude_code_env()
         or get_dsh_env()
         or get_muse_env()
+        or get_antigravity_env()
         or get_kimi_code_env()
     )
     for key in ("Agent-Model", "Committer-Agent-Model"):
@@ -1040,6 +1056,144 @@ def get_muse_env() -> Dict[str, str]:
     if prompt or model:
         env["Agent-Harness"] = "muse"
     return env
+
+
+def find_antigravity_transcript_file(conversation_id: str) -> str:
+    """Locate the transcript JSONL for an Antigravity conversation."""
+    if not conversation_id:
+        return ""
+    app_data_dirs = []
+    if env_dir := os.getenv("ANTIGRAVITY_APP_DATA_DIR", "").strip():
+        app_data_dirs.append(os.path.expanduser(env_dir))
+    for name in ("antigravity", "antigravity-cli", "antigravity-ide"):
+        candidate = os.path.expanduser(os.path.join("~/.gemini", name))
+        if candidate not in app_data_dirs:
+            app_data_dirs.append(candidate)
+    for base_dir in app_data_dirs:
+        logs_dir = os.path.join(
+            base_dir, "brain", conversation_id, ".system_generated", "logs"
+        )
+        for filename in ("transcript_full.jsonl", "transcript.jsonl"):
+            path = os.path.join(logs_dir, filename)
+            if os.path.isfile(path):
+                return path
+    return ""
+
+
+def clean_antigravity_user_prompt(content: str) -> str:
+    """Extract the user's prompt text from an Antigravity USER_INPUT step."""
+    if not isinstance(content, str):
+        return ""
+    match = ANTIGRAVITY_USER_REQUEST_RE.search(content)
+    if match:
+        return match.group(1).strip()
+    return ANTIGRAVITY_METADATA_BLOCK_RE.sub("", content).strip()
+
+
+def antigravity_model_from_content(content: str) -> str:
+    """Extract the latest selected model from <USER_SETTINGS_CHANGE>, if any."""
+    if not isinstance(content, str):
+        return ""
+    model = ""
+    for block in ANTIGRAVITY_SETTINGS_CHANGE_RE.finditer(content):
+        for candidate in ANTIGRAVITY_MODEL_SETTING_RE.findall(block.group(1)):
+            cleaned = candidate.strip()
+            if cleaned and cleaned.lower() not in {"none", "auto"}:
+                model = cleaned
+    return model
+
+
+def antigravity_tool_calls_have_git_commit(tool_calls) -> bool:
+    """Return True if any run_command tool call in the step invokes git commit."""
+    if not isinstance(tool_calls, list):
+        return False
+    for call in tool_calls:
+        if not isinstance(call, dict) or call.get("name") != "run_command":
+            continue
+        args = call.get("args")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                continue
+        if not isinstance(args, dict):
+            continue
+        cmd = args.get("CommandLine")
+        if not isinstance(cmd, str):
+            cmd = args.get("command")
+        if not isinstance(cmd, str):
+            continue
+        stripped = cmd.strip()
+        if stripped.startswith('"') and stripped.endswith('"'):
+            try:
+                decoded = json.loads(stripped)
+                if isinstance(decoded, str):
+                    cmd = decoded
+            except json.JSONDecodeError:
+                pass
+        if GIT_COMMIT_RE.search(cmd.lower()):
+            return True
+    return False
+
+
+def antigravity_env_from_lines(lines) -> Dict[str, str]:
+    """Build Agent-* metadata from Antigravity transcript JSONL lines."""
+    env = {}
+    model = ""
+    prompt = []
+    seen_git_commit = False
+    for line in reversed(lines):
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        step_type = data.get("type")
+        if not model and step_type == "PLANNER_RESPONSE":
+            raw_model = data.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                model = raw_model.strip()
+        if step_type == "USER_INPUT":
+            content = data.get("content", "")
+            if not model:
+                model = antigravity_model_from_content(content)
+            if not seen_git_commit and data.get("source") in (None, "USER_EXPLICIT"):
+                text = clean_antigravity_user_prompt(content)
+                if text:
+                    prompt.append(text)
+        elif (
+            not seen_git_commit
+            and prompt
+            and step_type == "PLANNER_RESPONSE"
+            and antigravity_tool_calls_have_git_commit(data.get("tool_calls"))
+        ):
+            seen_git_commit = True
+        if model and seen_git_commit:
+            break
+    if prompt:
+        env["Agent-Prompt"] = "\n----\n".join(reversed(prompt))
+    if model:
+        env["Agent-Model"] = model
+    if prompt or model:
+        env["Agent-Harness"] = "antigravity"
+    return env
+
+
+def get_antigravity_env() -> Dict[str, str]:
+    """Detect Antigravity conversation metadata from its local transcript."""
+    conversation_id = os.getenv("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if not conversation_id:
+        return {}
+    transcript_file = find_antigravity_transcript_file(conversation_id)
+    if not transcript_file:
+        return {}
+    try:
+        with open(transcript_file, "r") as f:
+            lines = f.readlines()
+    except OSError:
+        return {}
+    return antigravity_env_from_lines(lines)
 
 
 def default_zed_threads_db() -> str:
