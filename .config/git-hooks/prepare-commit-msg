@@ -1355,10 +1355,10 @@ def run_self_tests():
                     os.environ["ANTIGRAVITY_CONVERSATION_ID"] = conversation_id
 
                     self.assertEqual(
-                        agent_utils.get_antigravity_env(),
+                        agent_utils.get_agent_env(),
                         {
                             "Agent-Prompt": "first prompt\n----\nsecond prompt",
-                            "Agent-Model": "Gemini 4 Hydrogen (High)",
+                            "Agent-Model": "gemini-4-hydrogen",
                             "Agent-Harness": "antigravity",
                         },
                     )
@@ -1793,7 +1793,7 @@ def run_self_tests():
                 {
                     "AGENT": "1",
                     "AGENT_PROMPT": agent_prompt,
-                    "AGENT_MODEL": "same-model",
+                    "AGENT_MODEL": "Gemini 4 Hydrogen (High)",
                 }
             )
 
@@ -1818,16 +1818,16 @@ def run_self_tests():
             latest, previous, earliest, *_ = log.split("\x1e")
             self.assertIn("Agent-Harness: opencode", latest)
             self.assertIn("Agent-Prompt: (same as before)", latest)
-            self.assertIn("Agent-Model: same-model", latest)
+            self.assertIn("Agent-Model: gemini-4-hydrogen", latest)
             self.assertIn("Agent-Harness: opencode", previous)
             self.assertIn("Agent-Prompt: (same as before)", previous)
-            self.assertIn("Agent-Model: same-model", previous)
+            self.assertIn("Agent-Model: gemini-4-hydrogen", previous)
             self.assertIn("Agent-Harness: opencode", earliest)
             self.assertIn(
                 "Agent-Prompt:\n    same prompt\n\n    second line\n\n    third line",
                 earliest,
             )
-            self.assertIn("Agent-Model: same-model", earliest)
+            self.assertIn("Agent-Model: gemini-4-hydrogen", earliest)
             self.assertEqual(
                 agent_utils.normalize_repeated_value(
                     agent_utils.parse_commit_env(earliest, ["Agent-Prompt"])[

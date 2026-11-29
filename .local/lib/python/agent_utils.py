@@ -250,7 +250,16 @@ SECRET_PATTERNS = [
 
 def normalize_model_name(model: str) -> str:
     model = (model or "").strip()
-    return re.sub(r"(?:-internal|\[[^\[\]]*\])+$", "", model).rstrip()
+    model = re.sub(r"(?:-internal|\[[^\[\]]*\])+$", "", model).rstrip()
+    if not any(char.isspace() for char in model):
+        return model
+    model = re.sub(
+        r"\s+\((?:minimal|low|medium|high|xhigh|max|ultra)\)$",
+        "",
+        model,
+        flags=re.IGNORECASE,
+    )
+    return "-".join(model.lower().split())
 
 
 def get_agent_env() -> Dict[str, str]:
