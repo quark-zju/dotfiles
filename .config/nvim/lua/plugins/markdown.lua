@@ -3,13 +3,18 @@ local config = vim.fn.expand("~/.config/nvim/markdownlint.json")
 return {
   {
     "mfussenegger/nvim-lint",
-    opts = {
-      linters = {
-        ["markdownlint-cli2"] = {
-          args = { "--config", config },
-        },
-      },
-    },
+    opts = function(_, opts)
+      local parse = require("lint").linters["markdownlint-cli2"].parser
+      opts.linters["markdownlint-cli2"] = {
+        args = { "--config", config },
+        parser = function(...)
+          -- Project configuration can re-enable MD060.
+          return vim.tbl_filter(function(diagnostic)
+            return not vim.startswith(diagnostic.message, "error MD060/")
+          end, parse(...))
+        end,
+      }
+    end,
   },
   {
     "stevearc/conform.nvim",
