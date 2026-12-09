@@ -4,6 +4,12 @@ profile docked-t32p {
     ...output "*" disable
 }
 
+profile xgimi {
+    output "XGM XGIMI TV *" enable mode preferred scale 1.5 position 0,0
+    output eDP-1 disable
+    ...output "*" enable
+}
+
 # The optional wildcard in the external profile also matches zero outputs.
 profile laptop {
     output eDP-1 enable
