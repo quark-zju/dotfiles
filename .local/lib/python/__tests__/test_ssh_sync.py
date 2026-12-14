@@ -250,6 +250,64 @@ class ExecCommandTest(unittest.TestCase):
         call.assert_called_once_with("remote", "foo-bar", call_timeout=None)
 
 
+class RsyncCommandTest(unittest.TestCase):
+    def test_resolves_host_selectors(self):
+        hosts = ["first", "a@dev", "a@dev-long", "b@dev-long"]
+        self.assertEqual(ssh_sync._rsync_host("", hosts), "first")
+        self.assertEqual(ssh_sync._rsync_host("dev", hosts), "a@dev")
+        self.assertEqual(ssh_sync._rsync_host("a@long", hosts), "a@dev-long")
+        with self.assertRaisesRegex(ValueError, "ambiguous host"):
+            ssh_sync._rsync_host("long", hosts)
+        with self.assertRaisesRegex(ValueError, "no running"):
+            ssh_sync._rsync_host("missing", hosts)
+
+    def test_mirrors_tilde_and_preserves_remote_expansion(self):
+        with mock.patch.dict(os.environ, HOME="/local-home"), mock.patch.object(
+            ssh_sync, "list_hosts", return_value=["user@dev"]
+        ), mock.patch.object(
+            ssh_sync.subprocess, "run", return_value=mock.Mock(returncode=7)
+        ) as run:
+            self.assertEqual(ssh_sync._rsync_main(["-av", "~/a.py"]), 7)
+            run.assert_called_once_with(
+                ["rsync", "-av", "--", "/local-home/a.py", "user@dev:~/a.py"]
+            )
+            run.reset_mock()
+            self.assertEqual(ssh_sync._rsync_main(["dev:~/a.py"]), 7)
+            run.assert_called_once_with(
+                ["rsync", "--", "user@dev:~/a.py", "/local-home/a.py"]
+            )
+
+    def test_prints_shell_quoted_options_and_multiple_paths(self):
+        with mock.patch.object(
+            ssh_sync, "list_hosts", return_value=["user@dev"]
+        ), mock.patch.object(ssh_sync.subprocess, "run") as run, mock.patch.object(
+            sys, "stdout", new_callable=io.StringIO
+        ) as stdout:
+            status = ssh_sync._rsync_main(
+                ["--print-command", "-a", "--exclude", "*.tmp", "--", "a b", "c/", ":dst/"]
+            )
+
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            stdout.getvalue(), "rsync -a --exclude '*.tmp' -- 'a b' c/ user@dev:dst/\n"
+        )
+        run.assert_not_called()
+
+    def test_rejects_invalid_directions_and_implicit_relative_paths(self):
+        cases = [
+            ("local",),
+            (":relative",),
+            ("local", "other"),
+            (":remote", ":other"),
+            (":remote", "local", "destination"),
+        ]
+        with mock.patch.object(ssh_sync, "list_hosts") as list_hosts:
+            for paths in cases:
+                with self.subTest(paths=paths), self.assertRaises(ValueError):
+                    ssh_sync._rsync_main(paths)
+        list_hosts.assert_not_called()
+
+
 def values(count):
     import sys
 

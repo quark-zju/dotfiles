@@ -13,6 +13,16 @@ Omit ``--type`` to run a source containing only ``[a-z0-9._]`` characters as
 shell, or otherwise parse it as Python first and fall back to ``sh -c``. Shell
 commands stream stdin, stdout, and stderr.
 
+Use ssh-sync host and path shorthands with native rsync::
+
+    ssh_sync.py rsync '~/a.py'
+    ssh_sync.py rsync dev:'~/a.py' ./downloads/
+    ssh_sync.py rsync -a file.txt directory :backup/
+    ssh_sync.py rsync --print-command -a --exclude '*.tmp' -- directory/ :backup/
+
+Quote a leading tilde in a local operand to let each host expand its own home
+directory when mirroring a path.
+
 The flags override ``SSH_SYNC_ET_COMMAND``, ``SSH_SYNC_REMOTE_PYTHON``,
 ``SSH_SYNC_TIMEOUT``, and ``SSH_SYNC_MAX_FRAME`` respectively.  Use
 ``ssh_sync.py list`` and ``ssh_sync.py stop [HOST ...]`` to manage daemons.
@@ -2339,6 +2349,7 @@ def _control_main(command, hosts):
     operation = "stop" if command == "stop" else "info"
     addresses = [_socket_path(host) for host in hosts] if hosts else _daemon_sockets()
     found = False
+    running = []
     for address in addresses:
         info = _daemon_command(address, operation)
         if info is None:
@@ -2348,8 +2359,12 @@ def _control_main(command, hosts):
         if not info.get("ok"):
             print("%s\tunrecognised daemon: %s" % (address, info))
             continue
-        verb = "stopped" if command == "stop" else "running"
-        print("%s\t%s\tpid %d" % (info["host"], verb, info["pid"]))
+        if operation == "stop":
+            print("%s\tstopped\tpid %d" % (info["host"], info["pid"]))
+        else:
+            running.append((info["host"], info["pid"]))
+    for host, pid in sorted(running):
+        print("%s\trunning\tpid %d" % (host, pid))
     if not found:
         print("no ssh-sync daemon is running")
 
@@ -2403,6 +2418,25 @@ None, bool, finite numbers, str, bytes, and containers of those types.""",
     execute.add_argument("source", help="Python source or shell command")
     _add_call_options(execute)
 
+    rsync = commands.add_parser(
+        "rsync",
+        help="run rsync with ssh-sync host and path shorthands",
+        usage="%(prog)s [--print-command] [RSYNC_OPTIONS] [--] PATH [PATH ...]",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Use [user@]host:path for remote paths. Host substrings must be unique.
+:path uses the first running host. Relative remote paths start in its home.
+A single absolute or home-relative path mirrors the path on the other host.
+Quote a leading tilde to keep your shell from expanding it.
+
+Place rsync options before the paths. Use -- before the paths when passing
+an option value as a separate argument. Use rsync's -r or -a for directories.""",
+    )
+    rsync.add_argument(
+        "--print-command",
+        action="store_true",
+        help="print the command without running it",
+    )
+
     commands.add_parser("list", help="show running daemons")
     stop = commands.add_parser("stop", help="stop daemons")
     stop.add_argument("hosts", nargs="*")
@@ -2453,6 +2487,75 @@ def _exec_main(args):
     return 0
 
 
+def _rsync_operand(operand):
+    host, colon, path = operand.partition(":")
+    if colon and "/" not in host:
+        return host, path
+    if not operand:
+        raise ValueError("empty local path")
+    return None, operand
+
+
+def _rsync_host(selector, hosts):
+    if not selector:
+        if not hosts:
+            raise ValueError("no running ssh-sync host")
+        return hosts[0]
+    if selector in hosts:
+        return selector
+    user, _, hostname = selector.rpartition("@")
+    candidates = [
+        host for host in hosts if not user or host.rpartition("@")[0] == user
+    ]
+    exact = [host for host in candidates if hostname == host.rpartition("@")[2]]
+    matches = exact or [
+        host for host in candidates if hostname in host.rpartition("@")[2]
+    ]
+    if not matches:
+        raise ValueError("no running ssh-sync host matches %r" % selector)
+    if len(matches) > 1:
+        raise ValueError("ambiguous host %r (%s)" % (selector, ", ".join(matches)))
+    return matches[0]
+
+
+def _rsync_main(args):
+    from itertools import takewhile
+
+    if "--" in args:
+        split = args.index("--")
+        options, paths = args[:split], args[split + 1 :]
+    else:
+        options = list(takewhile(lambda arg: arg.startswith("-") and arg != "-", args))
+        paths = args[len(options) :]
+    print_command = "--print-command" in options
+    options = [option for option in options if option != "--print-command"]
+
+    if not paths:
+        raise ValueError("a source path is required")
+    operands = [_rsync_operand(path) for path in paths]
+    if len(operands) == 1:
+        host, path = operands[0]
+        if not path.startswith(("/", "~")):
+            raise ValueError("a single path must start with / or ~")
+        operands.append(("" if host is None else None, path))
+    destination_is_local = operands[-1][0] is None
+    if any((host is not None) != destination_is_local for host, _ in operands[:-1]):
+        raise ValueError(
+            "copy requires all sources on one side and destination on the other"
+        )
+
+    hosts = list_hosts()
+    rewritten = [
+        os.path.expanduser(path) if host is None else _rsync_host(host, hosts) + ":" + path
+        for host, path in operands
+    ]
+    argv = ["rsync", *options, "--", *rewritten]
+    if print_command:
+        print(shlex.join(argv))
+        return 0
+    return subprocess.run(argv).returncode
+
+
 def _install_main(force=False):
     import site
 
@@ -2498,6 +2601,12 @@ def _main():
         _remote_worker(sys.argv[2])
     elif command == "_remote_iterator" and len(sys.argv) >= 3:
         _remote_iterator_worker(int(sys.argv[2]))
+    elif command == "rsync" and sys.argv[2:] not in (["-h"], ["--help"]):
+        try:
+            return _rsync_main(sys.argv[2:])
+        except (ValueError, OSError) as error:
+            print("ssh_sync.py rsync: %s" % error, file=sys.stderr)
+            return 1
     else:
         args = _command_parser().parse_args()
         if args.command == "exec":
