@@ -13,7 +13,7 @@ Omit ``--type`` to run a source containing only ``[a-z0-9._]`` characters as
 shell, or otherwise parse it as Python first and fall back to ``sh -c``. Shell
 commands stream stdin, stdout, and stderr.
 
-Use ssh-sync host and path shorthands with native rsync::
+Run native rsync over the ssh-sync connection by default::
 
     ssh_sync.py rsync '~/a.py'
     ssh_sync.py rsync dev:'~/a.py' ./downloads/
@@ -21,7 +21,8 @@ Use ssh-sync host and path shorthands with native rsync::
     ssh_sync.py rsync --print-command -a --exclude '*.tmp' -- directory/ :backup/
 
 Quote a leading tilde in a local operand to let each host expand its own home
-directory when mirroring a path.
+directory when mirroring a path. Use ``-e`` or ``RSYNC_RSH`` to override the
+transport.
 
 The flags override ``SSH_SYNC_ET_COMMAND``, ``SSH_SYNC_REMOTE_PYTHON``,
 ``SSH_SYNC_TIMEOUT``, and ``SSH_SYNC_MAX_FRAME`` respectively.  Use
@@ -2429,7 +2430,8 @@ A single absolute or home-relative path mirrors the path on the other host.
 Quote a leading tilde to keep your shell from expanding it.
 
 Place rsync options before the paths. Use -- before the paths when passing
-an option value as a separate argument. Use rsync's -r or -a for directories.""",
+an option value as a separate argument. Use rsync's -r or -a for directories.
+The default transport is ssh-sync. Override it with -e or RSYNC_RSH.""",
     )
     rsync.add_argument(
         "--print-command",
@@ -2549,11 +2551,28 @@ def _rsync_main(args):
         os.path.expanduser(path) if host is None else _rsync_host(host, hosts) + ":" + path
         for host, path in operands
     ]
-    argv = ["rsync", *options, "--", *rewritten]
+    argv = ["rsync"]
+    if not os.environ.get("RSYNC_RSH"):
+        rsh = shlex.join([sys.executable, os.path.abspath(__file__), "_rsync_rsh"])
+        argv.extend(["-e", rsh])
+    argv.extend([*options, "--", *rewritten])
     if print_command:
         print(shlex.join(argv))
         return 0
     return subprocess.run(argv).returncode
+
+
+def _rsync_rsh(args):
+    if args[0] == "-l":
+        user, host, *command = args[1:]
+        host = user + "@" + host
+    else:
+        host, *command = args
+    # rsync prepares words for a remote shell, as it does when invoking ssh.
+    with open_process(host, ["sh", "-c", "cd && " + " ".join(command)]) as process:
+        return process.forward_stdio(
+            sys.stdin.buffer, sys.stdout.buffer, sys.stderr.buffer
+        )
 
 
 def _install_main(force=False):
@@ -2601,6 +2620,12 @@ def _main():
         _remote_worker(sys.argv[2])
     elif command == "_remote_iterator" and len(sys.argv) >= 3:
         _remote_iterator_worker(int(sys.argv[2]))
+    elif command == "_rsync_rsh":
+        try:
+            return _rsync_rsh(sys.argv[2:])
+        except (OSError, RuntimeError, RemoteError) as error:
+            print("ssh_sync.py rsync: %s" % error, file=sys.stderr)
+            return 1
     elif command == "rsync" and sys.argv[2:] not in (["-h"], ["--help"]):
         try:
             return _rsync_main(sys.argv[2:])

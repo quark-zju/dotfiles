@@ -1,6 +1,7 @@
 import os
 import io
 import json as json_alias
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -262,8 +263,10 @@ class RsyncCommandTest(unittest.TestCase):
             ssh_sync._rsync_host("missing", hosts)
 
     def test_mirrors_tilde_and_preserves_remote_expansion(self):
-        with mock.patch.dict(os.environ, HOME="/local-home"), mock.patch.object(
-            ssh_sync, "list_hosts", return_value=["user@dev"]
+        with mock.patch.dict(
+            os.environ, HOME="/local-home", RSYNC_RSH="ssh"
+        ), mock.patch.object(
+            ssh_sync, "list_hosts", return_value=["user@dev"],
         ), mock.patch.object(
             ssh_sync.subprocess, "run", return_value=mock.Mock(returncode=7)
         ) as run:
@@ -278,7 +281,7 @@ class RsyncCommandTest(unittest.TestCase):
             )
 
     def test_prints_shell_quoted_options_and_multiple_paths(self):
-        with mock.patch.object(
+        with mock.patch.dict(os.environ, RSYNC_RSH=""), mock.patch.object(
             ssh_sync, "list_hosts", return_value=["user@dev"]
         ), mock.patch.object(ssh_sync.subprocess, "run") as run, mock.patch.object(
             sys, "stdout", new_callable=io.StringIO
@@ -288,10 +291,31 @@ class RsyncCommandTest(unittest.TestCase):
             )
 
         self.assertEqual(status, 0)
+        argv = shlex.split(stdout.getvalue())
+        self.assertEqual(argv[:2], ["rsync", "-e"])
         self.assertEqual(
-            stdout.getvalue(), "rsync -a --exclude '*.tmp' -- 'a b' c/ user@dev:dst/\n"
+            shlex.split(argv[2]), [sys.executable, ssh_sync.__file__, "_rsync_rsh"]
+        )
+        self.assertEqual(
+            argv[3:], ["-a", "--exclude", "*.tmp", "--", "a b", "c/", "user@dev:dst/"]
         )
         run.assert_not_called()
+
+    def test_remote_shell_forwards_rsync_command_and_status(self):
+        with mock.patch.object(ssh_sync, "open_process") as open_process:
+            process = open_process.return_value.__enter__.return_value
+            process.forward_stdio.return_value = 23
+            status = ssh_sync._rsync_rsh(
+                ["-l", "user", "dev", "rsync", "--server", ".", r"~/a\ b"]
+            )
+
+        open_process.assert_called_once_with(
+            "user@dev", ["sh", "-c", r"cd && rsync --server . ~/a\ b"]
+        )
+        process.forward_stdio.assert_called_once_with(
+            sys.stdin.buffer, sys.stdout.buffer, sys.stderr.buffer
+        )
+        self.assertEqual(status, 23)
 
     def test_rejects_invalid_directions_and_implicit_relative_paths(self):
         cases = [
