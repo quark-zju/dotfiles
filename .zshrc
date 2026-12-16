@@ -187,7 +187,7 @@ path=("$HOME/.local/bin"(N-/) $path)
 
 # fzf {{{
 if command -v fzf >/dev/null 2>&1; then
-  eval "$(fzf --zsh)"
+  FZF_CTRL_T_COMMAND= FZF_ALT_C_COMMAND= eval "$(fzf --zsh)"
 fi
 # }}}
 
