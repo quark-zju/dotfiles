@@ -4,3 +4,4 @@ bun.lock
 !.codex/
 .vscode/
 .config/sway/config.local
+.config/waybar/style.local.css

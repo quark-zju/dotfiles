@@ -47,7 +47,7 @@ exec swaync
 exec /usr/libexec/xfce-polkit
 exec kanshi
 # Waybar implements D-Bus menus exported by StatusNotifierItem tray icons.
-exec touch /tmp/workspace-highlight.css && exec waybar
+exec touch /tmp/workspace-highlight.css ~/.config/waybar/style.local.css && exec waybar
 
 # Preserve the lid-dependent output state across a Sway reload. With the lid
 # open, reapply the kanshi profile to restore the configured output layout.
