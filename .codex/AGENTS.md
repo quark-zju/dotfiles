@@ -5,6 +5,8 @@ After changing a repo, commit by default:
 Prefer small, single-logic commits (e.g. move and modify = 2 commits).
 Add `-m 'Result: ...'` for meaningful data not tracked in the repo (e.g. benchmark changes).
 
+If this is a 3rd-party repo (~/src/3p/), and the work is intended to be a PR, use the repo-specific instruction about commit format instead.
+
 Note: under the codex sandbox `git add` can't write `.git/index.lock` - ask for permission.
 
 ## Missing tools
