@@ -9,7 +9,7 @@
 # layout, use the i3-config-wizard
 #
 
-font pango:Noto Sans CJK 10
+font pango:MiSans 10
 
 # Mod1: Alt
 # Mod4: Windows

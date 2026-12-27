@@ -19,7 +19,7 @@
 # with footclient if window PID -> shell PID mapping is desired.
 # XWayland is a transitional dependency for legacy apps and class-based rules.
 
-font pango:Noto Sans CJK 10
+font pango:MiSans 10
 
 set $mod Mod4
 set $alt Mod1
