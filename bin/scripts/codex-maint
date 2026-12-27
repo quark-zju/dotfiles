@@ -8,7 +8,7 @@ Actions:
                   "--consume <id>" 10 minutes before the next banked reset
                   expires, so the reset is not wasted.
   --consume ID    Spend one banked reset (RATE_LIMIT_RESET_CREDIT_ID).
-  --start-window  Start a fresh 5-hour usage window while it is still unused.
+  --start-window  Start an unused 5-hour window if it is not already fresh.
 
 Side effects and checks are appended to /tmp/codex-maint.log.
 """
@@ -32,6 +32,8 @@ LOG = Path("/tmp/codex-maint.log")
 UNIT_NAME = "codex-maint-consume"
 UNIT_PATTERN = f"{UNIT_NAME}*"
 UNIT_DIR = Path("~/.config/systemd/user").expanduser()
+
+FRESH_WINDOW_TOLERANCE_SECONDS = 10 * 60
 
 # Consume a banked reset this long before it expires.
 SCHEDULE_LEAD_SECONDS = 10 * 60
@@ -436,6 +438,17 @@ def command_start_window():
         log(f"start-window: 5-hour window already active: {used}% used")
         return 0
 
+    resets_at = window.get("resetsAt")
+    expected_reset = time.time() + window["windowDurationMins"] * 60
+    if (
+        resets_at is not None
+        and abs(resets_at - expected_reset) <= FRESH_WINDOW_TOLERANCE_SECONDS
+    ):
+        log(
+            f"start-window: 5-hour window already fresh; resets at {format_time(resets_at)}"
+        )
+        return 0
+
     log("start-window: 5-hour usage is 0%; starting a new window")
     start_window()
     log("start-window: done")
@@ -467,7 +480,7 @@ def parse_args(argv):
     actions.add_argument(
         "--start-window",
         action="store_true",
-        help="start a 5-hour usage window if it is still unused",
+        help="start an unused 5-hour window if it is not already fresh",
     )
     parser.add_argument(
         "--force",

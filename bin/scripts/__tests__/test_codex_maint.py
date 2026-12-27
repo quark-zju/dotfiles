@@ -420,6 +420,23 @@ class CommandStartWindowTest(CodexMaintTestCase):
         self.assertEqual(result, 0)
         starter.assert_called_once_with()
 
+    def test_fresh_window_reset_tolerance(self):
+        now = 1789977628
+        for offset in (-601, -600, 0, 600, 601):
+            with self.subTest(offset=offset):
+                primary = window(0, 300)
+                primary["resetsAt"] = now + 300 * 60 + offset
+                server = FakeServer(rate_limits(primary=primary))
+
+                with (
+                    self.fake_app_server(server),
+                    mock.patch.object(codex_maint.time, "time", return_value=now),
+                    mock.patch.object(codex_maint, "start_window") as starter,
+                ):
+                    self.assertEqual(codex_maint.command_start_window(), 0)
+
+                self.assertEqual(starter.call_count, int(abs(offset) > 600))
+
     def test_does_not_touch_active_window(self):
         limits = rate_limits(primary=window(12, 300))
 
