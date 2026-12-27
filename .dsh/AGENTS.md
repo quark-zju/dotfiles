@@ -21,6 +21,7 @@
 * 正文：必须同时包含：1. 用户需求概述；2. 核心决策逻辑（重在 *Why* 而非 *What*）。
 * 附加正文：若涉及性能或正确性改动，增加 `-m 'Result: TEXT'` 一节。
 * 注意：避免反引号 —— 会触发 shell 命令替换！改用双引号或单引号。
+* 历史 commit 可能有 Agent metadata，这些由 commit hook 添加，无需显式提供。
 * 对于第三方 repo (~/src/3p)，准备正式 PR，不适用。正式 PR commit 使用 repo 内的 Agent 和 Contributing 说明。
 
 ## 缺工具时询问
