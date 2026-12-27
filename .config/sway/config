@@ -55,8 +55,9 @@ bindswitch --locked --reload lid:on output eDP-1 disable
 bindswitch --locked --reload lid:off exec kanshictl reload
 
 # Lock after 10 idle minutes and before suspend.
+# Use swaylock -f before suspend so swayidle waits until the session is locked.
 exec swayidle -w \
-    timeout 600 'swaylock -f -c 111111' \
+    timeout 600 'hyprlock' \
     before-sleep 'swaylock -f -c 111111' \
     after-resume 'swaymsg reload'
 
@@ -74,7 +75,7 @@ bindsym $alt+Return exec $term
 bindsym $alt+semicolon exec $term
 bindsym $mod+c kill
 bindsym $alt+F4 kill
-bindsym $mod+x exec swaylock -f -c 111111
+bindsym $mod+x exec hyprlock
 bindsym $mod+p exec $menu
 bindsym Print exec grim
 bindsym $alt+Print exec grim -g "$(slurp)"
