@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Start Hyprlock and return once Sway confirms that the session is locked."""
+
+import fcntl
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+READY_MESSAGE = b"onLockLocked called"
+READY_TIMEOUT = 3
+
+
+def try_lock(handle):
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def lock_session():
+    deadline = time.monotonic() + READY_TIMEOUT
+    socket_name = Path(os.environ["SWAYSOCK"]).name
+    state_dir = Path(os.environ["XDG_RUNTIME_DIR"]) / f"{socket_name}.hyprlock"
+    state_dir.mkdir(mode=0o700, exist_ok=True)
+    log_path = state_dir / "hyprlock.log"
+
+    with (state_dir / "startup.lock").open("ab") as startup_lock:
+        while not try_lock(startup_lock):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("timed out waiting for another lock request")
+            time.sleep(0.05)
+
+        with (state_dir / "active.lock").open("ab") as active_lock:
+            if try_lock(active_lock):
+                with log_path.open("wb") as log:
+                    # The child keeps this lock held until it exits.
+                    subprocess.Popen(
+                        ["hyprlock"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                        pass_fds=(active_lock.fileno(),),
+                    )
+
+        with log_path.open("rb") as log, (state_dir / "active.lock").open(
+            "ab"
+        ) as active_lock:
+            while time.monotonic() < deadline:
+                log.seek(0)
+                output = log.read()
+                if try_lock(active_lock):
+                    raise RuntimeError(f"Hyprlock exited; see {log_path}")
+                if READY_MESSAGE in output:
+                    return
+                time.sleep(0.05)
+
+    raise RuntimeError(f"no lock confirmation before timeout; see {log_path}")
+
+
+if __name__ == "__main__":
+    try:
+        lock_session()
+    except (KeyError, OSError, RuntimeError) as error:
+        sys.exit(f"lock-session: {error}")
