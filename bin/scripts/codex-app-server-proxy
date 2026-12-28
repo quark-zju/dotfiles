@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Relay Codex Unix WebSockets and emit connection and thread metadata as JSONL."""
+"""Relay Codex Unix WebSockets and report client-to-thread associations."""
 
 import argparse
 import asyncio
@@ -10,6 +10,7 @@ from pathlib import Path
 import socket
 import struct
 import sys
+import tempfile
 from uuid import uuid4
 
 THREAD_METHODS = {"thread/start", "thread/resume", "thread/fork"}
@@ -17,13 +18,64 @@ TRACKED_METHODS = THREAD_METHODS | {"thread/unsubscribe", "turn/start", "turn/st
 MAX_INSPECTED_MESSAGE = 8 * 1024 * 1024
 
 
+class StateFile:
+    def __init__(self, path):
+        self.path = path
+        self.connections = {}
+
+    def write(self):
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self.path.parent, delete=False
+            ) as stream:
+                temporary = Path(stream.name)
+                json.dump({"connections": self.connections}, stream)
+                stream.write("\n")
+            temporary.replace(self.path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def record(self, connection, event, fields):
+        connection_id = connection.id
+        if event == "connected":
+            self.connections[connection_id] = {"pid": connection.pid, "threads": {}}
+        elif event == "disconnected":
+            if self.connections.pop(connection_id, None) is None:
+                return
+        elif event == "thread_attached":
+            thread_id = fields["thread_id"]
+            if not isinstance(thread_id, str):
+                return
+            self.connections[connection_id]["threads"][thread_id] = fields["session_id"]
+        elif event == "thread_unsubscribe":
+            if fields["status"] not in {"unsubscribed", "notSubscribed", "notLoaded"}:
+                return
+            self.connections[connection_id]["threads"].pop(fields["thread_id"], None)
+        else:
+            return
+
+        try:
+            self.write()
+        except OSError as error:
+            print(
+                f"codex-app-server-proxy: cannot update {self.path}: {error}",
+                file=sys.stderr,
+            )
+
+
 class Connection:
-    def __init__(self, pid):
+    def __init__(self, pid, state_file):
         self.pid = pid
         self.id = uuid4().hex
         self.pending = {}
+        self.state_file = state_file
 
     def emit(self, event, **fields):
+        if self.state_file is not None:
+            self.state_file.record(self, event, fields)
+            return
         print(
             json.dumps(
                 {"event": event, "connection_id": self.id, "pid": self.pid, **fields}
@@ -136,13 +188,13 @@ async def relay_frames(reader, writer, connection, from_client):
             return
 
 
-async def handle_client(reader, writer, upstream):
+async def handle_client(reader, writer, upstream, state_file):
     peer = writer.get_extra_info("socket")
     pid, uid, _ = struct.unpack(
         "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
     )
     server_writer = None
-    connection = Connection(pid)
+    connection = Connection(pid, state_file)
     try:
         if uid != os.getuid():
             return
@@ -180,15 +232,19 @@ async def handle_client(reader, writer, upstream):
         connection.emit("disconnected")
 
 
-async def run(listen, upstream):
+async def run(listen, upstream, state_file):
     # Bind immediately with a restrictive umask and never replace an existing socket.
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     os.umask(0o077)
     with listener:
         listener.bind(str(listen))
         try:
+            if state_file is not None:
+                state_file.write()
             server = await asyncio.start_unix_server(
-                lambda reader, writer: handle_client(reader, writer, upstream),
+                lambda reader, writer: handle_client(
+                    reader, writer, upstream, state_file
+                ),
                 sock=listener,
             )
             stopped = asyncio.Event()
@@ -197,6 +253,9 @@ async def run(listen, upstream):
                 await stopped.wait()
         finally:
             listen.unlink(missing_ok=True)
+            if state_file is not None and state_file.connections:
+                state_file.connections.clear()
+                state_file.write()
 
 
 def main():
@@ -205,9 +264,24 @@ def main():
     parser.add_argument(
         "--upstream", type=Path, required=True, help="app-server socket path"
     )
+    parser.add_argument(
+        "--state-file",
+        type=Path,
+        help="write live PID and thread associations as JSON instead of printing events",
+    )
     args = parser.parse_args()
+    state_file = None
+    if args.state_file is not None:
+        if args.state_file.resolve() in {
+            args.listen.resolve(),
+            args.upstream.resolve(),
+        }:
+            parser.error("--state-file must differ from the socket paths")
+        if args.state_file.exists() and not args.state_file.is_file():
+            parser.error("--state-file must be a regular file")
+        state_file = StateFile(args.state_file)
     try:
-        asyncio.run(run(args.listen, args.upstream))
+        asyncio.run(run(args.listen, args.upstream, state_file))
     except KeyboardInterrupt:
         pass
     except OSError as error:
