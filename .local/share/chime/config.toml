@@ -1,1 +1,6 @@
 scheme = "microsoft"
+reset_to_chinese_on_activate = true
+suppress_emoji_in_ide = true
+
+[fuzzy]
+ue_ve = false
