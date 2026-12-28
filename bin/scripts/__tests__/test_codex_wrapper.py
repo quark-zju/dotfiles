@@ -1,10 +1,12 @@
 import json
 import os
+import runpy
 import subprocess
 import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 WRAPPER = Path(__file__).parents[3] / ".local" / "bin" / "codex"
 
@@ -94,6 +96,51 @@ class CodexWrapperTest(unittest.TestCase):
             json.loads(line)
             for line in (self.root / "leash.jsonl").read_text().splitlines()
         ]
+
+    def test_shared_socket_execs_tui_with_its_desktop_environment(self):
+        wrapper = runpy.run_path(str(WRAPPER))
+        endpoint = self.runtime_dir / "codex-app-server" / "proxy.sock"
+        with (
+            mock.patch.object(
+                Path, "is_socket", autospec=True, return_value=True
+            ) as probe,
+            mock.patch.object(os, "execve", side_effect=SystemExit(0)) as execve,
+            mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_RUNTIME_DIR": str(self.runtime_dir),
+                    "SSH_CLIENT_PID": "789",
+                },
+            ),
+            self.assertRaises(SystemExit),
+        ):
+            wrapper["run_remote_tui"]("/fake/codex", ["resume", "--last"])
+        probe.assert_called_once_with(endpoint)
+        executable, args, env = execve.call_args.args
+        self.assertEqual(executable, "/fake/codex")
+        self.assertEqual(
+            args, [executable, "resume", "--remote", f"unix://{endpoint}", "--last"]
+        )
+        self.assertEqual(env["CODEX_TUI_PID"], str(os.getpid()))
+        self.assertEqual(env["CODEX_APP_SERVER_SOCKET"], str(endpoint))
+        self.assertEqual(env["SSH_CLIENT_PID"], "789")
+
+    def test_non_linux_execs_codex_without_runtime_directory(self):
+        wrapper = runpy.run_path(str(WRAPPER))
+        with (
+            mock.patch("sys.platform", "darwin"),
+            mock.patch("sys.argv", [str(WRAPPER)]),
+            mock.patch.object(os, "execv", side_effect=SystemExit(0)) as execv,
+            mock.patch.dict(
+                os.environ,
+                {"PATH": str(self.bin_dir), "HOME": str(self.root)},
+                clear=True,
+            ),
+            self.assertRaises(SystemExit),
+        ):
+            wrapper["main"]()
+        executable = str(self.bin_dir / "codex")
+        execv.assert_called_once_with(executable, [executable])
 
     def test_no_args_runs_tui_through_per_process_socket(self):
         completed = self.run_wrapper()

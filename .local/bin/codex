@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run interactive Codex sessions through a per-TUI app server."""
+"""Run interactive Codex sessions through the shared proxy when available."""
 
 from __future__ import annotations
 
@@ -100,6 +100,18 @@ def run_remote_tui(executable: str, args: list[str]) -> int:
         raise RuntimeError("XDG_RUNTIME_DIR must be set to an absolute path")
 
     server_dir = Path(runtime_dir, "codex-app-server")
+    shared_socket = server_dir / "proxy.sock"
+    if shared_socket.is_socket():
+        endpoint = f"unix://{shared_socket}"
+        environment = os.environ.copy()
+        environment["CODEX_APP_SERVER_SOCKET"] = str(shared_socket)
+        environment["CODEX_TUI_PID"] = str(os.getpid())
+        environment["CODEX_TUI_START_TICKS"] = process_start_ticks()
+        remote_args = ["--remote", endpoint]
+        if args:
+            remote_args = ["resume", *remote_args, *args[1:]]
+        os.execve(executable, [executable, *remote_args], environment)
+
     server_dir.mkdir(mode=0o700, exist_ok=True)
     socket_path = server_dir / f"{os.getpid()}.sock"
     log_path = server_dir / f"{os.getpid()}.log"
@@ -158,7 +170,11 @@ def main() -> int:
     try:
         executable = find_real_codex()
         args = sys.argv[1:]
-        if args and args[0] != "resume" or os.getenv("CODEX_SKIP_AUTO_APP_SERVER"):
+        if (
+            sys.platform != "linux"
+            or (args and args[0] != "resume")
+            or os.getenv("CODEX_SKIP_AUTO_APP_SERVER")
+        ):
             command = sandboxed_codex_command(executable, *args)
             os.execv(command[0], command)
         return run_remote_tui(executable, args)
