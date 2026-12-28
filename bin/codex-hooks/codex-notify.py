@@ -206,6 +206,98 @@ def runtime_dir() -> str | None:
     return None
 
 
+def shared_codex_hook(agent: str) -> bool:
+    directory = runtime_dir()
+    if agent != "Codex" or directory is None:
+        return False
+    endpoint = os.fsencode(f"unix://{directory}/codex-app-server/upstream/server.sock")
+    for pid in ancestors(os.getppid()):
+        if process_name(pid) != "codex":
+            continue
+        try:
+            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            return False
+        return b"app-server" in args and endpoint in args
+    return False
+
+
+def shared_ssh_sync():
+    # The app-server runs under systemd and may lack the shell's Python path.
+    library = str(Path(__file__).resolve().parents[2] / ".local/lib/python")
+    if library not in sys.path:
+        sys.path.append(library)
+    import ssh_sync
+
+    return ssh_sync
+
+
+def shared_desktop(session_id: str) -> dict[str, Any] | None:
+    base = runtime_dir()
+    if base is None:
+        return None
+    directory = Path(base, "codex-app-server")
+    try:
+        connections = json.loads((directory / "state.json").read_text())["connections"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if not isinstance(connections, dict):
+        return None
+
+    candidates = []
+    for connection in connections.values():
+        if not isinstance(connection, dict):
+            continue
+        threads = connection.get("threads")
+        pid = connection.get("pid")
+        if not isinstance(threads, dict) or type(pid) is not int or pid <= 1:
+            continue
+        if session_id not in threads and session_id not in threads.values():
+            continue
+        stat = process_stat(pid)
+        if stat is None:
+            continue
+        try:
+            entries = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        env = dict(entry.split(b"=", 1) for entry in entries if b"=" in entry)
+        if (
+            env.get(b"CODEX_APP_SERVER_SOCKET") != os.fsencode(directory / "proxy.sock")
+            or env.get(b"CODEX_TUI_PID") != str(pid).encode()
+            or env.get(b"CODEX_TUI_START_TICKS") != str(stat[1]).encode()
+        ):
+            continue
+        candidates.append((session_id in threads, stat[1], pid, env))
+    if not candidates:
+        return None
+
+    _, start_time, pid, env = max(candidates, key=lambda item: item[:3])
+    if b"SSH_CLIENT_PID" in env:
+        try:
+            desktop_pid = int(env[b"SSH_CLIENT_PID"])
+            hosts = shared_ssh_sync().list_hosts()
+            if desktop_pid > 0 and hosts:
+                return {
+                    "host": hosts[0],
+                    "pid": desktop_pid,
+                    "process_start_time": None,
+                }
+        except Exception as error:
+            log_event("remote_route_failed", session_id=session_id, error=repr(error))
+        return None
+
+    sway_socket = env.get(b"SWAYSOCK")
+    socket_path = os.fsdecode(sway_socket) if sway_socket else resolve_swaysock()
+    if socket_path:
+        return {
+            "sway_socket": socket_path,
+            "pid": pid,
+            "process_start_time": start_time,
+        }
+    return None
+
+
 def session_state_dir(session_id: str) -> Path | None:
     directory_base = runtime_dir()
     if directory_base is None:
@@ -229,7 +321,10 @@ def state_path(session_id: str, run_id: str) -> Path | None:
 
 
 def save_prompt(
-    payload: dict[str, Any], agent: str, run_id: str
+    payload: dict[str, Any],
+    agent: str,
+    run_id: str,
+    desktop: dict[str, Any] | None = None,
 ) -> dict[str, object] | None:
     session_id = payload.get("session_id")
     prompt = payload.get("prompt")
@@ -242,7 +337,11 @@ def save_prompt(
     if prompt.startswith((TITLE_PROMPT_PREFIX, RECAP_PROMPT_PREFIX)):
         log_event("prompt_skipped", session_id=session_id, reason="internal_prompt")
         return
-    process = agent_process(agent, session_id)
+    process = (
+        (desktop["pid"], desktop["process_start_time"])
+        if desktop is not None
+        else agent_process(agent, session_id)
+    )
     if process is None:
         log_event(
             "prompt_skipped",
@@ -269,6 +368,8 @@ def save_prompt(
             "pid": pid,
             "process_start_time": start_time,
         }
+        if desktop is not None:
+            state["desktop"] = desktop
         path.write_text(json.dumps(state, ensure_ascii=False))
     except OSError as error:
         log_event(
@@ -726,6 +827,54 @@ def dispatch_desktop(
         )
 
 
+def dispatch_saved_desktop(
+    event: str, session_id: str, run_id: str, saved: dict[str, Any]
+) -> None:
+    desktop = saved["desktop"]
+    host = desktop.get("host")
+    if host is not None:
+        try:
+            shared_ssh_sync().call_remote(
+                host,
+                apply_desktop_event,
+                event,
+                session_id,
+                run_id,
+                saved,
+                True,
+                call_timeout=20,
+            )
+        except Exception as error:
+            log_event("remote_dispatch_failed", run_id=run_id, error=repr(error))
+        return
+
+    previous = os.environ.get("SWAYSOCK")
+    os.environ["SWAYSOCK"] = desktop["sway_socket"]
+    try:
+        apply_desktop_event(event, session_id, run_id, saved)
+    finally:
+        if previous is None:
+            os.environ.pop("SWAYSOCK", None)
+        else:
+            os.environ["SWAYSOCK"] = previous
+
+
+def clear_shared_session(session_id: str) -> None:
+    directory = session_state_dir(session_id)
+    if directory is None:
+        return
+    for path in directory.glob("*.json"):
+        try:
+            saved = json.loads(path.read_text())
+            path.unlink()
+        except (OSError, ValueError):
+            continue
+        if isinstance(saved, dict) and isinstance(saved.get("desktop"), dict):
+            run_id = saved.get("run_id")
+            if isinstance(run_id, str):
+                dispatch_saved_desktop("Interrupt", session_id, run_id, saved)
+
+
 def show_notify(
     agent_name: str,
     title: str | None,
@@ -874,13 +1023,26 @@ def handle_event(payload: dict[str, Any], agent: str) -> None:
         has_ssh_client_pid="SSH_CLIENT_PID" in os.environ,
         agent=agent,
     )
-    if resolve_swaysock() is None and "SSH_CLIENT_PID" not in os.environ:
+    shared = shared_codex_hook(agent)
+    if not shared and resolve_swaysock() is None and "SSH_CLIENT_PID" not in os.environ:
         log_event("hook_skipped", run_id=run_id, reason="no_display_route")
         return
 
     saved = None
     if event == "UserPromptSubmit":
-        saved = save_prompt(payload, agent, run_id)
+        if shared:
+            thread_id = payload.get("thread_id")
+            desktop = shared_desktop(
+                thread_id if isinstance(thread_id, str) else session_id
+            )
+            if desktop is None:
+                log_event(
+                    "hook_skipped", run_id=run_id, reason="no_shared_desktop_route"
+                )
+                return
+            saved = save_prompt(payload, agent, run_id, desktop)
+        else:
+            saved = save_prompt(payload, agent, run_id)
         if saved is None:
             return
     elif event in ("Stop", "Interrupt"):
@@ -891,11 +1053,17 @@ def handle_event(payload: dict[str, Any], agent: str) -> None:
             else:
                 log_event("notification_skipped", run_id=run_id, reason="no_prompt")
     elif event == "SessionEnd":
+        if shared:
+            clear_shared_session(session_id)
+            return
         clear_session_prompts(session_id)
     else:
         log_event("hook_skipped", run_id=run_id, reason="unsupported_event")
         return
-    dispatch_desktop(event, session_id, run_id, saved)
+    if saved is not None and "desktop" in saved:
+        dispatch_saved_desktop(event, session_id, run_id, saved)
+    elif not shared:
+        dispatch_desktop(event, session_id, run_id, saved)
 
 
 def main() -> None:

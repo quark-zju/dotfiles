@@ -206,6 +206,68 @@ class SavePrompt(unittest.TestCase):
         self.assertEqual(state["process_start_time"], 456)
 
 
+class SharedDesktop(unittest.TestCase):
+    def test_stop_reuses_submit_route_after_client_disconnects(self):
+        payload = {"session_id": "session", "turn_id": "turn", "prompt": "hi"}
+        desktop = {"host": "desktop", "pid": 23, "process_start_time": None}
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(codex_notify, "runtime_dir", return_value=directory),
+            mock.patch.object(codex_notify, "shared_codex_hook", return_value=True),
+            mock.patch.object(
+                codex_notify, "shared_desktop", side_effect=[desktop, None]
+            ) as lookup,
+            mock.patch.object(codex_notify, "shared_ssh_sync") as transport,
+            mock.patch.object(codex_notify, "load_thread_title", return_value=None),
+        ):
+            codex_notify.handle_event(
+                {**payload, "hook_event_name": "UserPromptSubmit"}, "Codex"
+            )
+            codex_notify.handle_event({**payload, "hook_event_name": "Stop"}, "Codex")
+
+        lookup.assert_called_once_with("session")
+        calls = transport.return_value.call_remote.call_args_list
+        self.assertEqual([call.args[0] for call in calls], ["desktop", "desktop"])
+        self.assertEqual([call.args[2] for call in calls], ["UserPromptSubmit", "Stop"])
+        self.assertEqual([call.args[5]["pid"] for call in calls], [23, 23])
+
+    def test_reads_tui_environment_and_checks_process_start_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            proxy = Path(directory, "codex-app-server")
+            proxy.mkdir()
+            (proxy / "state.json").write_text(
+                json.dumps(
+                    {
+                        "connections": {
+                            "client": {"pid": 42, "threads": {"thread": "session"}}
+                        }
+                    }
+                )
+            )
+            environment = os.fsencode(
+                f"CODEX_APP_SERVER_SOCKET={proxy / 'proxy.sock'}\0"
+                "CODEX_TUI_PID=42\0CODEX_TUI_START_TICKS=100\0SWAYSOCK=/desktop.sock\0"
+            )
+            with (
+                mock.patch.object(codex_notify, "runtime_dir", return_value=directory),
+                mock.patch.object(
+                    codex_notify, "process_stat", side_effect=[(1, 100), (1, 101)]
+                ),
+                mock.patch.object(
+                    Path, "read_bytes", autospec=True, return_value=environment
+                ),
+            ):
+                self.assertEqual(
+                    codex_notify.shared_desktop("session"),
+                    {
+                        "sway_socket": "/desktop.sock",
+                        "pid": 42,
+                        "process_start_time": 100,
+                    },
+                )
+                self.assertIsNone(codex_notify.shared_desktop("session"))
+
+
 class MainHarnessArg(unittest.TestCase):
     def run_main(self, argv, payload=None):
         stdin = io.StringIO(json.dumps(payload) if payload is not None else "")
