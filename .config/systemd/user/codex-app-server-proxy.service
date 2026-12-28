@@ -1,0 +1,7 @@
+[Unit]
+Description=Codex app-server proxy
+Requires=codex-app-server-proxy.socket codex-app-server.service
+After=codex-app-server-proxy.socket codex-app-server.service
+
+[Service]
+ExecStart=%Y/../../../bin/scripts/codex-app-server-proxy --systemd --upstream %t/codex-app-server/upstream/server.sock --state-file %t/codex-app-server/state.json

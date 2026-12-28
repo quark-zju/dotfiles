@@ -1,0 +1,12 @@
+[Unit]
+Description=Codex app-server proxy socket
+
+[Socket]
+ListenStream=%t/codex-app-server/proxy.sock
+Accept=no
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
