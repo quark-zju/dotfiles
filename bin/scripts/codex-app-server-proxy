@@ -188,6 +188,16 @@ async def relay_frames(reader, writer, connection, from_client):
             return
 
 
+async def open_upstream(path):
+    # The service may have been started before it has bound its socket.
+    async with asyncio.timeout(10):
+        while True:
+            try:
+                return await asyncio.open_unix_connection(path)
+            except (FileNotFoundError, ConnectionRefusedError):
+                await asyncio.sleep(0.1)
+
+
 async def handle_client(reader, writer, upstream, state_file):
     peer = writer.get_extra_info("socket")
     pid, uid, _ = struct.unpack(
@@ -199,7 +209,7 @@ async def handle_client(reader, writer, upstream, state_file):
         if uid != os.getuid():
             return
         request = await reader.readuntil(b"\r\n\r\n")
-        server_reader, server_writer = await asyncio.open_unix_connection(upstream)
+        server_reader, server_writer = await open_upstream(upstream)
         server_writer.write(request)
         await server_writer.drain()
         response = await server_reader.readuntil(b"\r\n\r\n")
@@ -223,6 +233,11 @@ async def handle_client(reader, writer, upstream, state_file):
                     raise result
     except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
         pass
+    except TimeoutError:
+        print(
+            f"codex-app-server-proxy: timed out connecting to {upstream}",
+            file=sys.stderr,
+        )
     except (OSError, asyncio.LimitOverrunError) as error:
         print(f"codex-app-server-proxy: {error}", file=sys.stderr)
     finally:
@@ -232,12 +247,34 @@ async def handle_client(reader, writer, upstream, state_file):
         connection.emit("disconnected")
 
 
+def systemd_listener():
+    if (
+        os.environ.get("LISTEN_PID") != str(os.getpid())
+        or os.environ.get("LISTEN_FDS") != "1"
+    ):
+        raise RuntimeError("expected one systemd listening socket for this process")
+    listener = socket.socket(fileno=3)
+    if (
+        listener.family != socket.AF_UNIX
+        or listener.type != socket.SOCK_STREAM
+        or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+    ):
+        listener.close()
+        raise RuntimeError("systemd did not pass a listening Unix stream socket")
+    listener.set_inheritable(False)
+    return listener
+
+
 async def run(listen, upstream, state_file):
-    # Bind immediately with a restrictive umask and never replace an existing socket.
-    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     os.umask(0o077)
+    listener = (
+        systemd_listener()
+        if listen is None
+        else socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    )
     with listener:
-        listener.bind(str(listen))
+        if listen is not None:
+            listener.bind(str(listen))
         try:
             if state_file is not None:
                 state_file.write()
@@ -252,7 +289,8 @@ async def run(listen, upstream, state_file):
             async with server:
                 await stopped.wait()
         finally:
-            listen.unlink(missing_ok=True)
+            if listen is not None:
+                listen.unlink(missing_ok=True)
             if state_file is not None and state_file.connections:
                 state_file.connections.clear()
                 state_file.write()
@@ -260,7 +298,11 @@ async def run(listen, upstream, state_file):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--listen", type=Path, required=True, help="proxy socket path")
+    listener = parser.add_mutually_exclusive_group(required=True)
+    listener.add_argument("--listen", type=Path, help="proxy socket path")
+    listener.add_argument(
+        "--systemd", action="store_true", help="use the systemd listening socket"
+    )
     parser.add_argument(
         "--upstream", type=Path, required=True, help="app-server socket path"
     )
@@ -273,7 +315,7 @@ def main():
     state_file = None
     if args.state_file is not None:
         if args.state_file.resolve() in {
-            args.listen.resolve(),
+            args.listen.resolve() if args.listen is not None else None,
             args.upstream.resolve(),
         }:
             parser.error("--state-file must differ from the socket paths")
@@ -284,7 +326,7 @@ def main():
         asyncio.run(run(args.listen, args.upstream, state_file))
     except KeyboardInterrupt:
         pass
-    except OSError as error:
+    except (OSError, RuntimeError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 
 
