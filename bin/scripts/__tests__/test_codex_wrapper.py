@@ -100,30 +100,36 @@ class CodexWrapperTest(unittest.TestCase):
     def test_shared_socket_execs_tui_with_its_desktop_environment(self):
         wrapper = runpy.run_path(str(WRAPPER))
         endpoint = self.runtime_dir / "codex-app-server" / "proxy.sock"
-        with (
-            mock.patch.object(
-                Path, "is_socket", autospec=True, return_value=True
-            ) as probe,
-            mock.patch.object(os, "execve", side_effect=SystemExit(0)) as execve,
-            mock.patch.dict(
-                os.environ,
-                {
-                    "XDG_RUNTIME_DIR": str(self.runtime_dir),
-                    "SSH_CLIENT_PID": "789",
-                },
-            ),
-            self.assertRaises(SystemExit),
-        ):
-            wrapper["run_remote_tui"]("/fake/codex", ["resume", "--last"])
-        probe.assert_called_once_with(endpoint)
-        executable, args, env = execve.call_args.args
-        self.assertEqual(executable, "/fake/codex")
-        self.assertEqual(
-            args, [executable, "resume", "--remote", f"unix://{endpoint}", "--last"]
+        remote = ["--remote", f"unix://{endpoint}"]
+        scenarios = (
+            ([], [*remote, "--cd", os.getcwd()]),
+            (["resume", "--last"], ["resume", *remote, "--cd", os.getcwd(), "--last"]),
+            (["resume", "-C", "/chosen"], ["resume", *remote, "-C", "/chosen"]),
         )
-        self.assertEqual(env["CODEX_TUI_PID"], str(os.getpid()))
-        self.assertEqual(env["CODEX_APP_SERVER_SOCKET"], str(endpoint))
-        self.assertEqual(env["SSH_CLIENT_PID"], "789")
+        for args, expected in scenarios:
+            with (
+                self.subTest(args=args),
+                mock.patch.object(
+                    Path, "is_socket", autospec=True, return_value=True
+                ) as probe,
+                mock.patch.object(os, "execve", side_effect=SystemExit(0)) as execve,
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "XDG_RUNTIME_DIR": str(self.runtime_dir),
+                        "SSH_CLIENT_PID": "789",
+                    },
+                ),
+                self.assertRaises(SystemExit),
+            ):
+                wrapper["run_remote_tui"]("/fake/codex", args)
+            probe.assert_called_once_with(endpoint)
+            executable, argv, env = execve.call_args.args
+            self.assertEqual(executable, "/fake/codex")
+            self.assertEqual(argv, [executable, *expected])
+            self.assertEqual(env["CODEX_TUI_PID"], str(os.getpid()))
+            self.assertEqual(env["CODEX_APP_SERVER_SOCKET"], str(endpoint))
+            self.assertEqual(env["SSH_CLIENT_PID"], "789")
 
     def test_non_linux_execs_codex_without_runtime_directory(self):
         wrapper = runpy.run_path(str(WRAPPER))

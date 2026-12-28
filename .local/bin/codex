@@ -108,8 +108,18 @@ def run_remote_tui(executable: str, args: list[str]) -> int:
         environment["CODEX_TUI_PID"] = str(os.getpid())
         environment["CODEX_TUI_START_TICKS"] = process_start_ticks()
         remote_args = ["--remote", endpoint]
+        resume_args = args[1:]
+        options = (
+            resume_args[: resume_args.index("--")]
+            if "--" in resume_args
+            else resume_args
+        )
+        if not any(
+            option == "--cd" or option.startswith(("--cd=", "-C")) for option in options
+        ):
+            remote_args.extend(["--cd", os.getcwd()])
         if args:
-            remote_args = ["resume", *remote_args, *args[1:]]
+            remote_args = ["resume", *remote_args, *resume_args]
         os.execve(executable, [executable, *remote_args], environment)
 
     server_dir.mkdir(mode=0o700, exist_ok=True)
