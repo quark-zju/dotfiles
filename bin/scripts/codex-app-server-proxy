@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Relay Codex Unix WebSockets and emit connection and thread metadata as JSONL."""
+
+import argparse
+import asyncio
+import json
+import os
+import signal
+from pathlib import Path
+import socket
+import struct
+import sys
+from uuid import uuid4
+
+THREAD_METHODS = {"thread/start", "thread/resume", "thread/fork"}
+TRACKED_METHODS = THREAD_METHODS | {"thread/unsubscribe", "turn/start", "turn/steer"}
+MAX_INSPECTED_MESSAGE = 8 * 1024 * 1024
+
+
+class Connection:
+    def __init__(self, pid):
+        self.pid = pid
+        self.id = uuid4().hex
+        self.pending = {}
+
+    def emit(self, event, **fields):
+        print(
+            json.dumps(
+                {"event": event, "connection_id": self.id, "pid": self.pid, **fields}
+            ),
+            flush=True,
+        )
+
+    def observe(self, payload, from_client):
+        try:
+            message = json.loads(payload)
+        except (ValueError, UnicodeError):
+            return
+        if not isinstance(message, dict):
+            return
+        request_id = message.get("id")
+        if type(request_id) not in (int, str):
+            return
+        if from_client:
+            method = message.get("method")
+            if not isinstance(method, str) or method not in TRACKED_METHODS:
+                return
+            params = message.get("params") or {}
+            if not isinstance(params, dict):
+                return
+            thread_id = params.get("threadId")
+            self.pending[request_id] = method, thread_id
+            if method in {"turn/start", "turn/steer"}:
+                self.emit(
+                    "turn_requested",
+                    method=method,
+                    request_id=request_id,
+                    thread_id=thread_id,
+                )
+            return
+
+        if "method" in message:
+            return
+        request = self.pending.pop(request_id, None)
+        if request is None:
+            return
+        method, thread_id = request
+        result = message.get("result")
+        if not isinstance(result, dict):
+            return
+        if method in THREAD_METHODS:
+            thread = result.get("thread")
+            if not isinstance(thread, dict):
+                return
+            self.emit(
+                "thread_attached",
+                method=method,
+                thread_id=thread.get("id"),
+                session_id=thread.get("sessionId"),
+            )
+        elif method == "thread/unsubscribe":
+            self.emit(
+                "thread_unsubscribe", thread_id=thread_id, status=result.get("status")
+            )
+        else:
+            turn = result.get("turn")
+            turn_id = turn.get("id") if isinstance(turn, dict) else result.get("turnId")
+            self.emit(
+                "turn_accepted",
+                method=method,
+                request_id=request_id,
+                thread_id=thread_id,
+                turn_id=turn_id,
+            )
+
+
+async def relay_frames(reader, writer, connection, from_client):
+    message = None
+    while True:
+        header = await reader.readexactly(2)
+        first, second = header
+        opcode = first & 15
+        length = second & 127
+        if length in (126, 127):
+            extended = await reader.readexactly(2 if length == 126 else 8)
+            header += extended
+            length = int.from_bytes(extended, "big")
+        mask = await reader.readexactly(4) if second & 128 else b""
+        if opcode in (1, 2):
+            # Only inspect uncompressed JSON text. All frames are relayed verbatim.
+            message = bytearray() if opcode == 1 and not first & 112 else None
+        inspect = opcode in (0, 1) and message is not None
+        if inspect and len(message) + length <= MAX_INSPECTED_MESSAGE:
+            payload = await reader.readexactly(length)
+            if mask:
+                payload_to_inspect = bytes(
+                    byte ^ mask[index % 4] for index, byte in enumerate(payload)
+                )
+            else:
+                payload_to_inspect = payload
+            message.extend(payload_to_inspect)
+            if first & 128:
+                connection.observe(message, from_client)
+                message = None
+            writer.write(header + mask + payload)
+        else:
+            if inspect:
+                message = None
+            writer.write(header + mask)
+            while length:
+                chunk = await reader.readexactly(min(length, 65536))
+                writer.write(chunk)
+                await writer.drain()
+        await writer.drain()
+        if opcode == 8:
+            return
+
+
+async def handle_client(reader, writer, upstream):
+    peer = writer.get_extra_info("socket")
+    pid, uid, _ = struct.unpack(
+        "3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    )
+    server_writer = None
+    connection = Connection(pid)
+    try:
+        if uid != os.getuid():
+            return
+        request = await reader.readuntil(b"\r\n\r\n")
+        server_reader, server_writer = await asyncio.open_unix_connection(upstream)
+        server_writer.write(request)
+        await server_writer.drain()
+        response = await server_reader.readuntil(b"\r\n\r\n")
+        writer.write(response)
+        await writer.drain()
+        if response.split(b" ", 2)[1:2] != [b"101"]:
+            return
+        connection.emit("connected")
+        tasks = [
+            asyncio.create_task(relay_frames(reader, server_writer, connection, True)),
+            asyncio.create_task(relay_frames(server_reader, writer, connection, False)),
+        ]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, Exception):
+                    raise result
+    except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+        pass
+    except (OSError, asyncio.LimitOverrunError) as error:
+        print(f"codex-app-server-proxy: {error}", file=sys.stderr)
+    finally:
+        writer.close()
+        if server_writer is not None:
+            server_writer.close()
+        connection.emit("disconnected")
+
+
+async def run(listen, upstream):
+    # Bind immediately with a restrictive umask and never replace an existing socket.
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    os.umask(0o077)
+    with listener:
+        listener.bind(str(listen))
+        try:
+            server = await asyncio.start_unix_server(
+                lambda reader, writer: handle_client(reader, writer, upstream),
+                sock=listener,
+            )
+            stopped = asyncio.Event()
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stopped.set)
+            async with server:
+                await stopped.wait()
+        finally:
+            listen.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--listen", type=Path, required=True, help="proxy socket path")
+    parser.add_argument(
+        "--upstream", type=Path, required=True, help="app-server socket path"
+    )
+    args = parser.parse_args()
+    try:
+        asyncio.run(run(args.listen, args.upstream))
+    except KeyboardInterrupt:
+        pass
+    except OSError as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
