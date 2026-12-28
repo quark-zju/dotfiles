@@ -59,10 +59,6 @@ window#waybar {
     padding: 1px 6px;
 }
 
-#tray widget > image {
-    -gtk-icon-shadow: 0 0 2px rgba(255, 255, 255, 0.85);
-}
-
 #custom-separator {
     padding: 0;
     color: #666666;
