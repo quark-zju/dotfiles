@@ -48,7 +48,7 @@ exec /usr/libexec/xfce-polkit
 exec kanshi
 # Waybar implements D-Bus menus exported by StatusNotifierItem tray icons.
 # Keep the GTK icon theme local to Waybar, including GDK's Wayland settings.
-exec touch /tmp/workspace-highlight.css ~/.config/waybar/style.local.css && exec env XDG_CONFIG_HOME="$HOME/.config/waybar" GTK_USE_PORTAL=0 GSETTINGS_BACKEND=keyfile waybar -c "$HOME/.config/waybar/config.jsonc" -s "$HOME/.config/waybar/style.css"
+exec touch "${XDG_RUNTIME_DIR:?}/workspace-highlight.css" ~/.config/waybar/style.local.css && ln -sfnT "$XDG_RUNTIME_DIR/workspace-highlight.css" "$HOME/.config/waybar/workspace-highlight.css" && exec env XDG_CONFIG_HOME="$HOME/.config/waybar" GTK_USE_PORTAL=0 GSETTINGS_BACKEND=keyfile waybar -c "$HOME/.config/waybar/config.jsonc" -s "$HOME/.config/waybar/style.css"
 
 # Preserve the lid-dependent output state across a Sway reload. With the lid
 # open, reapply the kanshi profile to restore the configured output layout.

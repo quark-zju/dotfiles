@@ -5,3 +5,4 @@ bun.lock
 .vscode/
 .config/sway/config.local
 .config/waybar/style.local.css
+.config/waybar/workspace-highlight.css

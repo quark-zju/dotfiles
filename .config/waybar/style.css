@@ -1,4 +1,4 @@
-@import url("/tmp/workspace-highlight.css");
+@import url("workspace-highlight.css");
 /* Machine-specific overrides, such as padding for rounded screen corners.
    This file is untracked. */
 @import url("style.local.css");

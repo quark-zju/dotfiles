@@ -23,8 +23,6 @@ from typing import Any
 TITLE_PROMPT_PREFIX = "Generate a concise, single-line task title "
 RECAP_PROMPT_PREFIX = "Write a brief catch-up for a user returning to this "
 NOTIFICATION_EXPIRE_MS = 30_000
-WORKSPACE_HIGHLIGHT_PATH = "/tmp/workspace-highlight.css"
-WORKSPACE_HIGHLIGHT_STATE_PATH = "/tmp/workspace-highlight.json"
 
 
 def log_event(event: str, **fields: object) -> None:
@@ -603,11 +601,16 @@ def write_workspace_highlights(
     import json
     from pathlib import Path
 
+    directory = runtime_dir()
+    if directory is None:
+        return
+    style_path = Path(directory) / "workspace-highlight.css"
+    state_path = style_path.with_suffix(".json")
+
     try:
-        with Path(WORKSPACE_HIGHLIGHT_PATH).open("r+") as style:
+        with style_path.open("r+") as style:
             fcntl.flock(style, fcntl.LOCK_EX)
             try:
-                state_path = Path(WORKSPACE_HIGHLIGHT_STATE_PATH)
                 value = json.loads(state_path.read_text())
                 sessions = value if isinstance(value, dict) else {}
             except (OSError, json.JSONDecodeError):
