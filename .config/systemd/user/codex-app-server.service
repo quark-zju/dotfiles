@@ -5,4 +5,4 @@ Description=Shared Codex app-server
 RuntimeDirectory=codex-app-server/upstream
 RuntimeDirectoryMode=0700
 UMask=0077
-ExecStart=/usr/bin/codex app-server --listen unix://%t/codex-app-server/upstream/server.sock
+ExecStart=codex app-server --listen unix://%t/codex-app-server/upstream/server.sock
