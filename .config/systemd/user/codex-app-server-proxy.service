@@ -4,4 +4,5 @@ Requires=codex-app-server-proxy.socket codex-app-server.service
 After=codex-app-server-proxy.socket codex-app-server.service
 
 [Service]
-ExecStart=%Y/../../../bin/scripts/codex-app-server-proxy --systemd --upstream %t/codex-app-server/upstream/server.sock --state-file %t/codex-app-server/state.json
+# Socket activation requires the Python process to retain systemd's LISTEN_PID.
+ExecStart=/usr/bin/python3 %Y/../../../bin/scripts/codex-app-server-proxy --systemd --upstream %t/codex-app-server/upstream/server.sock --state-file %t/codex-app-server/state.json
