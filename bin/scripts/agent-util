@@ -780,12 +780,21 @@ def main() -> int:
             )
             print(f"{timestamp_hint}{text}", end="\n\n", flush=True)
 
+        def print_quota_wait(send_at: float, windows: tuple[str, ...]) -> None:
+            print(
+                f"agent-util: {' and '.join(windows)} usage exhausted; "
+                f"auto-waiting until {local_timestamp(send_at)} to send message",
+                file=sys.stderr,
+                flush=True,
+            )
+
         try:
             session_id, summary = send_message(
                 args.session,
                 message_text(args.message),
                 args.wait,
                 on_intermediate=print_intermediate,
+                on_quota_wait=print_quota_wait,
             )
         except KeyboardInterrupt:
             return 130

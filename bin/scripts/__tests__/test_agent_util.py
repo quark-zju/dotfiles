@@ -732,6 +732,28 @@ class MessageTextTest(unittest.TestCase):
             agent_util.message_text([], io.StringIO("\n"))
 
 
+class SendCommandTest(unittest.TestCase):
+    def test_announces_quota_wait_on_stderr(self):
+        def fake_send(_session, _message, _wait, on_intermediate, on_quota_wait):
+            on_quota_wait(1000, ("5-hour",))
+            return "abcdef", None
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(agent_util, "send_message", fake_send),
+            mock.patch.object(
+                agent_util.sys, "argv", ["agent-util", "send", "abc", "hello"]
+            ),
+            mock.patch.object(agent_util.sys, "stderr", stderr),
+            mock.patch.object(agent_util.sys, "stdout", io.StringIO()),
+        ):
+            self.assertEqual(agent_util.main(), 0)
+
+        self.assertIn("5-hour usage exhausted", stderr.getvalue())
+        self.assertIn("auto-waiting until", stderr.getvalue())
+        self.assertIn("to send message", stderr.getvalue())
+
+
 class ParseArgsTest(unittest.TestCase):
     def test_timestamps_are_enabled_by_default(self):
         for argv in (
