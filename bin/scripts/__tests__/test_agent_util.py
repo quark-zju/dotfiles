@@ -28,6 +28,8 @@ class FakeAppServerClient:
     items_by_socket = {}
     turns_by_socket = {}
     notifications_by_socket = {}
+    rate_limits_by_socket = {}
+    rate_limit_errors_by_socket = {}
     requests = []
 
     def __init__(self, socket_path):
@@ -57,6 +59,11 @@ class FakeAppServerClient:
             return self.turns_by_socket[self.socket_path].pop(0)
         if method == "turn/start":
             return {"turn": {"id": "turn-id", "status": "inProgress"}}
+        if method == "account/rateLimits/read":
+            error = self.rate_limit_errors_by_socket.get(self.socket_path)
+            if error is not None:
+                raise error
+            return self.rate_limits_by_socket.get(self.socket_path)
         raise AssertionError(method)
 
     def next_notification(self):
@@ -125,6 +132,107 @@ class ResolveSessionTest(unittest.TestCase):
             agent_util.resolve_session([], "abc")
 
 
+def quota_limits(used_percent, duration_mins, resets_at=1000):
+    return {
+        "rateLimitsByLimitId": {
+            "codex": {
+                "primary": {
+                    "usedPercent": used_percent,
+                    "windowDurationMins": duration_mins,
+                    "resetsAt": resets_at,
+                }
+            }
+        }
+    }
+
+
+class QuotaWaitTargetTest(unittest.TestCase):
+    def test_waits_one_minute_after_five_hour_reset(self):
+        self.assertEqual(
+            agent_util.quota_wait_target(quota_limits(100, 300)),
+            (1060.0, ("5-hour",)),
+        )
+
+    def test_waits_for_weekly_reset(self):
+        self.assertEqual(
+            agent_util.quota_wait_target(quota_limits(100, 10080)),
+            (1060.0, ("weekly",)),
+        )
+
+    def test_does_not_wait_below_full_usage(self):
+        self.assertIsNone(agent_util.quota_wait_target(quota_limits(99, 300)))
+
+    def test_uses_latest_reset_when_both_windows_are_exhausted(self):
+        limits = {
+            "rateLimits": {
+                "primary": {
+                    "usedPercent": 100,
+                    "windowDurationMins": 300,
+                    "resetsAt": 1000,
+                },
+                "secondary": {
+                    "usedPercent": 100,
+                    "windowDurationMins": 10080,
+                    "resetsAt": 5000,
+                },
+            }
+        }
+
+        self.assertEqual(
+            agent_util.quota_wait_target(limits),
+            (5060.0, ("5-hour", "weekly")),
+        )
+
+    def test_prefers_modern_rate_limit_shape(self):
+        limits = {
+            "rateLimits": {
+                "primary": {
+                    "usedPercent": 100,
+                    "windowDurationMins": 300,
+                    "resetsAt": 1000,
+                }
+            },
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "primary": {
+                        "usedPercent": 0,
+                        "windowDurationMins": 300,
+                        "resetsAt": 1000,
+                    }
+                }
+            },
+        }
+
+        self.assertIsNone(agent_util.quota_wait_target(limits))
+
+    def test_unrecognized_or_incomplete_quota_is_unlimited(self):
+        for limits in (
+            None,
+            {},
+            {"rateLimits": "unknown"},
+            {"rateLimits": {"primary": {"usedPercent": 100}}},
+            {
+                "rateLimits": {
+                    "primary": {
+                        "usedPercent": 100,
+                        "windowDurationMins": 300,
+                    }
+                }
+            },
+            {
+                "rateLimits": {
+                    "primary": {
+                        "usedPercent": "100",
+                        "windowDurationMins": 300,
+                        "resetsAt": 1000,
+                    }
+                }
+            },
+        ):
+            with self.subTest(limits=limits):
+                self.assertIsNone(agent_util.quota_wait_target(limits))
+
+
 class WaitForSessionTest(unittest.TestCase):
     def test_waits_until_session_is_idle(self):
         snapshots = iter(
@@ -183,6 +291,8 @@ class SendMessageTest(unittest.TestCase):
         FakeAppServerClient.items_by_socket = {}
         FakeAppServerClient.turns_by_socket = {}
         FakeAppServerClient.notifications_by_socket = {}
+        FakeAppServerClient.rate_limits_by_socket = {}
+        FakeAppServerClient.rate_limit_errors_by_socket = {}
         FakeAppServerClient.threads_by_socket = {
             self.first_socket: [
                 {"id": "old-session", "status": {"type": "notLoaded"}},
@@ -319,6 +429,76 @@ class SendMessageTest(unittest.TestCase):
 
         self.assertEqual(session_id, "abcdef-123")
         self.assertEqual(summary, "")
+
+    def test_waits_for_quota_reset_before_sending(self):
+        FakeAppServerClient.rate_limits_by_socket[self.first_socket] = quota_limits(
+            100, 300, resets_at=1000
+        )
+        sleeps = []
+        waits = []
+
+        session_id, _summary = agent_util.send_message(
+            "abcdef",
+            "hello",
+            socket_dir=self.socket_dir,
+            client_factory=FakeAppServerClient,
+            on_quota_wait=lambda send_at, windows: waits.append((send_at, windows)),
+            sleep=sleeps.append,
+            now=lambda: 100,
+        )
+
+        self.assertEqual(session_id, "abcdef-123")
+        self.assertEqual(waits, [(1060.0, ("5-hour",))])
+        self.assertEqual(sleeps, [960.0])
+        self.assertIn(
+            (
+                self.first_socket,
+                "turn/start",
+                {
+                    "threadId": "abcdef-123",
+                    "input": [{"type": "text", "text": "hello"}],
+                },
+            ),
+            FakeAppServerClient.requests,
+        )
+
+    def test_sends_immediately_when_quota_cannot_be_read(self):
+        FakeAppServerClient.rate_limit_errors_by_socket[self.first_socket] = OSError(
+            "no response"
+        )
+        waits = []
+
+        session_id, _summary = agent_util.send_message(
+            "abcdef",
+            "hello",
+            socket_dir=self.socket_dir,
+            client_factory=FakeAppServerClient,
+            on_quota_wait=lambda *_args: waits.append(True),
+            sleep=lambda _delay: self.fail("slept"),
+            now=lambda: 100,
+        )
+
+        self.assertEqual(session_id, "abcdef-123")
+        self.assertEqual(waits, [])
+
+    def test_sends_immediately_when_quota_format_is_unrecognized(self):
+        FakeAppServerClient.rate_limits_by_socket[self.first_socket] = {
+            "unexpected": "shape"
+        }
+        waits = []
+
+        session_id, _summary = agent_util.send_message(
+            "abcdef",
+            "hello",
+            socket_dir=self.socket_dir,
+            client_factory=FakeAppServerClient,
+            on_quota_wait=lambda *_args: waits.append(True),
+            sleep=lambda _delay: self.fail("slept"),
+            now=lambda: 100,
+        )
+
+        self.assertEqual(session_id, "abcdef-123")
+        self.assertEqual(waits, [])
 
 
 class TailMessagesTest(unittest.TestCase):

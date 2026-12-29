@@ -25,6 +25,8 @@ import ssh_sync_ops  # noqa: E402
 Agent = dict[str, Any]
 APP_SERVER_TIMEOUT = 5
 TAIL_MESSAGE_TYPES = frozenset(("user", "commentary", "final"))
+QUOTA_WINDOWS = {300: "5-hour", 10080: "weekly"}
+QUOTA_RESET_GRACE_SECONDS = 60
 
 
 class AppServerClient:
@@ -256,6 +258,65 @@ def resolve_session(agents: list[Agent], query: str) -> Agent:
     return matches[0]
 
 
+def quota_wait_target(
+    rate_limits: Any,
+) -> tuple[float, tuple[str, ...]] | None:
+    """Return when sending may resume after exhausted usage windows.
+
+    Codex reports rate limits as primary/secondary windows keyed by
+    windowDurationMins inside rateLimits or rateLimitsByLimitId['codex'].
+    Unknown or incomplete data is treated as unlimited: return None.
+    """
+    if not isinstance(rate_limits, dict):
+        return None
+
+    by_id = rate_limits.get("rateLimitsByLimitId")
+    snapshot = by_id.get("codex") if isinstance(by_id, dict) else None
+    if not isinstance(snapshot, dict):
+        snapshot = rate_limits.get("rateLimits")
+    if not isinstance(snapshot, dict):
+        return None
+
+    target = None
+    exhausted = []
+    for name in ("primary", "secondary"):
+        window = snapshot.get(name)
+        if not isinstance(window, dict):
+            continue
+        label = QUOTA_WINDOWS.get(window.get("windowDurationMins"))
+        used = window.get("usedPercent")
+        resets_at = window.get("resetsAt")
+        if (
+            label is None
+            or isinstance(used, bool)
+            or not isinstance(used, (int, float))
+            or used < 100
+            or isinstance(resets_at, bool)
+            or not isinstance(resets_at, (int, float))
+        ):
+            continue
+        exhausted.append(label)
+        window_target = float(resets_at) + QUOTA_RESET_GRACE_SECONDS
+        if target is None or window_target > target:
+            target = window_target
+
+    if target is None:
+        return None
+    return target, tuple(exhausted)
+
+
+def read_rate_limits(
+    socket_path: Path,
+    client_factory: Callable[[Path], AppServerClient] = AppServerClient,
+) -> Any:
+    """Read Codex account rate limits; None means quota is undetectable."""
+    try:
+        with client_factory(socket_path) as client:
+            return client.request("account/rateLimits/read", {})
+    except Exception:
+        return None
+
+
 def wait_for_session(
     query: str,
     interval: float,
@@ -413,12 +474,25 @@ def send_message(
     socket_dir: Path | None = None,
     client_factory: Callable[[Path], AppServerClient] = AppServerClient,
     on_intermediate: Callable[[str], None] | None = None,
+    on_quota_wait: Callable[[float, tuple[str, ...]], None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], float] = time.time,
 ) -> tuple[str, str | None]:
     agent = resolve_session(
         app_server_sessions(socket_dir, client_factory),
         query,
     )
     session_id = agent["session_id"]
+    quota_target = quota_wait_target(
+        read_rate_limits(agent["app_server_socket"], client_factory)
+    )
+    if quota_target is not None:
+        send_at, windows = quota_target
+        delay = send_at - now()
+        if delay > 0:
+            if on_quota_wait is not None:
+                on_quota_wait(send_at, windows)
+            sleep(delay)
     with client_factory(agent["app_server_socket"]) as client:
         if wait:
             client.request(
