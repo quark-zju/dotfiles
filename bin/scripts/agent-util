@@ -305,14 +305,10 @@ def quota_wait_target(
     return target, tuple(exhausted)
 
 
-def read_rate_limits(
-    socket_path: Path,
-    client_factory: Callable[[Path], AppServerClient] = AppServerClient,
-) -> Any:
+def read_rate_limits(client: AppServerClient) -> Any:
     """Read Codex account rate limits; None means quota is undetectable."""
     try:
-        with client_factory(socket_path) as client:
-            return client.request("account/rateLimits/read", {})
+        return client.request("account/rateLimits/read", {})
     except Exception:
         return None
 
@@ -483,17 +479,9 @@ def send_message(
         query,
     )
     session_id = agent["session_id"]
-    quota_target = quota_wait_target(
-        read_rate_limits(agent["app_server_socket"], client_factory)
-    )
-    if quota_target is not None:
-        send_at, windows = quota_target
-        delay = send_at - now()
-        if delay > 0:
-            if on_quota_wait is not None:
-                on_quota_wait(send_at, windows)
-            sleep(delay)
-    with client_factory(agent["app_server_socket"]) as client:
+    socket_path = agent["app_server_socket"]
+
+    def send_with(client: AppServerClient) -> tuple[str, str | None]:
         if wait:
             client.request(
                 "thread/resume",
@@ -514,6 +502,21 @@ def send_message(
             result["turn"],
             on_intermediate,
         )
+
+    with client_factory(socket_path) as client:
+        quota_target = quota_wait_target(read_rate_limits(client))
+        if quota_target is None:
+            return send_with(client)
+        send_at, windows = quota_target
+        delay = send_at - now()
+        if delay <= 0:
+            return send_with(client)
+        if on_quota_wait is not None:
+            on_quota_wait(send_at, windows)
+    # Do not hold the shared connection idle across a potentially long wait.
+    sleep(delay)
+    with client_factory(socket_path) as client:
+        return send_with(client)
 
 
 def tail_messages(

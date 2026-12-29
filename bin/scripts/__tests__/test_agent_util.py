@@ -31,9 +31,11 @@ class FakeAppServerClient:
     rate_limits_by_socket = {}
     rate_limit_errors_by_socket = {}
     requests = []
+    instances = []
 
     def __init__(self, socket_path):
         self.socket_path = socket_path
+        FakeAppServerClient.instances.append(self)
 
     def __enter__(self):
         return self
@@ -293,6 +295,7 @@ class SendMessageTest(unittest.TestCase):
         FakeAppServerClient.notifications_by_socket = {}
         FakeAppServerClient.rate_limits_by_socket = {}
         FakeAppServerClient.rate_limit_errors_by_socket = {}
+        FakeAppServerClient.instances = []
         FakeAppServerClient.threads_by_socket = {
             self.first_socket: [
                 {"id": "old-session", "status": {"type": "notLoaded"}},
@@ -324,6 +327,21 @@ class SendMessageTest(unittest.TestCase):
             ),
             FakeAppServerClient.requests,
         )
+
+    def test_reuses_the_quota_connection_for_sending(self):
+        agent_util.send_message(
+            "abcdef",
+            "hello",
+            socket_dir=self.socket_dir,
+            client_factory=FakeAppServerClient,
+        )
+
+        connections = [
+            client
+            for client in FakeAppServerClient.instances
+            if client.socket_path == self.first_socket
+        ]
+        self.assertEqual(len(connections), 2)
 
     def test_does_not_match_session_not_loaded_by_app_server(self):
         with self.assertRaisesRegex(ValueError, "no current session"):
@@ -450,6 +468,12 @@ class SendMessageTest(unittest.TestCase):
         self.assertEqual(session_id, "abcdef-123")
         self.assertEqual(waits, [(1060.0, ("5-hour",))])
         self.assertEqual(sleeps, [960.0])
+        connections = [
+            client
+            for client in FakeAppServerClient.instances
+            if client.socket_path == self.first_socket
+        ]
+        self.assertEqual(len(connections), 3)
         self.assertIn(
             (
                 self.first_socket,
