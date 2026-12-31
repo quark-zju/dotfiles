@@ -33,6 +33,11 @@ UNIT_NAME = "codex-maint-consume"
 UNIT_PATTERN = f"{UNIT_NAME}*"
 UNIT_DIR = Path("~/.config/systemd/user").expanduser()
 
+# usedPercent rounds to 0 for a window that is already running but barely
+# used, so resetsAt is compared with a full window to tell that state apart
+# from an unused window that still needs a ping.
+FRESH_WINDOW_TOLERANCE_SECONDS = 10 * 60
+
 # Consume a banked reset this long before it expires.
 SCHEDULE_LEAD_SECONDS = 10 * 60
 
@@ -437,12 +442,24 @@ def command_start_window():
         return 0
 
     resets_at = window.get("resetsAt")
-    # While no window is active, resetsAt is only a projection (now plus the
-    # window duration) that never advances by itself. That projected "fresh"
-    # state is exactly the one that needs a ping to actually start the
-    # window; only a non-zero usedPercent means a window is already running.
-    detail = f"; resets at {format_time(resets_at)}" if resets_at is not None else ""
-    log(f"start-window: 5-hour usage is 0%; starting a new window{detail}")
+    now = time.time()
+    expected_reset = now + window["windowDurationMins"] * 60
+
+    # resetsAt ~= now + window means no window has started yet: that is the
+    # fresh state, and a ping is what starts it. An earlier resetsAt that is
+    # still in the future means a window is already running even though usage
+    # still rounds to 0%. A resetsAt in the past is stale and starts one too.
+    if (
+        resets_at is not None
+        and now < resets_at < expected_reset - FRESH_WINDOW_TOLERANCE_SECONDS
+    ):
+        log(
+            "start-window: 5-hour window already running at 0% used; "
+            f"resets at {format_time(resets_at)}"
+        )
+        return 0
+
+    log("start-window: 5-hour window is fresh; starting a new window")
     start_window()
     log("start-window: done")
     return 0
