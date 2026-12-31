@@ -420,7 +420,7 @@ class CommandStartWindowTest(CodexMaintTestCase):
         self.assertEqual(result, 0)
         starter.assert_called_once_with()
 
-    def test_fresh_window_reset_tolerance(self):
+    def test_starts_fresh_window_even_with_projected_reset(self):
         now = 1789977628
         for offset in (-601, -600, 0, 600, 601):
             with self.subTest(offset=offset):
@@ -435,7 +435,7 @@ class CommandStartWindowTest(CodexMaintTestCase):
                 ):
                     self.assertEqual(codex_maint.command_start_window(), 0)
 
-                self.assertEqual(starter.call_count, int(abs(offset) > 600))
+                starter.assert_called_once_with()
 
     def test_does_not_touch_active_window(self):
         limits = rate_limits(primary=window(12, 300))
